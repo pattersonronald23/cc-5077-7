@@ -23,3 +23,4 @@ __pycache__/
 *.log
 .env
 .env.*
+/runtime_outputs/

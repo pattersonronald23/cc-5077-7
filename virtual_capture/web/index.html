@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>虚拟采集卡 · 广播信号面板</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <h1>虚拟采集卡接入层 · 广播信号面板</h1>
+      <p>软件设备产生带帧号 RGB 与通道标记 PCM；回调引用、租约/拷贝、有界队列和回收审计均在内核中执行。</p>
+    </div>
+    <div id="statePill" class="pill state-idle">IDLE</div>
+  </header>
+
+  <main class="layout">
+    <section class="card controls-card">
+      <h2>采集控制</h2>
+      <label class="field">
+        <span>虚拟设备</span>
+        <select id="deviceSelect"></select>
+      </label>
+      <p id="deviceDescription" class="hint"></p>
+
+      <label class="field">
+        <span>回调节奏</span>
+        <select id="rhythmSelect">
+          <option value="steady">steady · 固定间隔</option>
+          <option value="jitter" selected>jitter · 抖动间隔</option>
+          <option value="burst">burst · 突发后空闲</option>
+        </select>
+      </label>
+
+      <label class="field">
+        <span>模拟慢渲染 <b id="slowValue">80 ms</b></span>
+        <input id="slowRender" type="range" min="0" max="400" step="10" value="80">
+      </label>
+
+      <label class="field">
+        <span>缓冲保留策略</span>
+        <select id="retentionSelect">
+          <option value="auto">auto · 按压力选择租约/拷贝</option>
+          <option value="lease">lease · 强制持有租约</option>
+          <option value="copy">copy · 回调内拷贝脱离</option>
+        </select>
+      </label>
+
+      <label class="field">
+        <span>预览丢帧预算（令牌/秒）</span>
+        <input id="dropBudget" type="number" min="0" max="200" step="1" value="20">
+      </label>
+
+      <div class="button-row">
+        <button id="startBtn" class="btn primary" type="button">开始采集</button>
+        <button id="stopBtn" class="btn danger" type="button" disabled>停止并回收</button>
+      </div>
+      <div id="controlMessage" class="control-message" role="status">界面已连接内核；点击“开始采集”启动真实回调线程。</div>
+
+      <dl class="meta-list">
+        <dt>输出目录</dt><dd id="outputDir">—</dd>
+        <dt>核验结果</dt><dd id="verifyResult">尚未停止核验</dd>
+      </dl>
+
+      <div class="path-diagram">
+        <strong>真实数据路径</strong>
+        <code>设备线程 → CallbackRef（仅回调有效）→ 序号/条码检查 → copy 或 BufferLease → 有界队列 → Canvas / 音频表</code>
+        <code>同一回调 → record 队列 → recording.avi + audio.wav + JSONL 时间线</code>
+      </div>
+    </section>
+
+    <section class="card preview-card">
+      <div class="card-head">
+        <h2>实时预览</h2>
+        <span id="frameBadge" class="badge">FRAME —</span>
+      </div>
+      <div class="canvas-wrap">
+        <canvas id="previewCanvas" width="320" height="180"></canvas>
+        <div id="previewPlaceholder" class="canvas-placeholder">等待回调中的真实视频帧</div>
+      </div>
+      <div class="timestamp-grid">
+        <div><span>采集时间 capture</span><b id="captureTime">—</b></div>
+        <div><span>到达时间 arrival</span><b id="arrivalTime">—</b></div>
+        <div><span>呈现时间 presentation</span><b id="presentationTime">—</b></div>
+      </div>
+      <div class="audio-meters">
+        <div class="meter">
+          <div class="meter-label"><span>左声道标记 L · 440Hz / 块首 1200Hz</span><b id="leftLevel">0</b></div>
+          <div class="meter-track"><i id="leftBar" class="bar left"></i></div>
+        </div>
+        <div class="meter">
+          <div class="meter-label"><span>右声道标记 R · 880Hz / 块首 2400Hz</span><b id="rightLevel">0</b></div>
+          <div class="meter-track"><i id="rightBar" class="bar right"></i></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="card status-card">
+      <h2>回调内核状态</h2>
+      <div id="statsGrid" class="stats-grid">
+        <div class="stat"><span>状态</span><b id="statState">idle</b></div>
+        <div class="stat"><span>视频回调</span><b id="statVideo">0</b></div>
+        <div class="stat"><span>音频回调</span><b id="statAudio">0</b></div>
+        <div class="stat"><span>序列错误</span><b id="statSeqError">0</b></div>
+      </div>
+      <h3>缓冲池 / 租约</h3>
+      <div id="poolStats" class="kv-block">等待内核数据…</div>
+      <h3>有界队列</h3>
+      <div id="queueStats" class="kv-block">等待内核数据…</div>
+      <h3>策略与工作线程</h3>
+      <div id="policyStats" class="kv-block">等待内核数据…</div>
+    </section>
+
+    <section class="card log-card">
+      <div class="card-head">
+        <h2>采集回调广播信号</h2>
+        <div class="log-tools">
+          <label class="checkbox"><input id="autoScroll" type="checkbox" checked> 自动滚动</label>
+          <button id="clearLogBtn" class="btn small" type="button">清空</button>
+        </div>
+      </div>
+      <div id="eventLog" class="event-log" aria-live="polite"></div>
+    </section>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>
