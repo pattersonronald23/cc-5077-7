@@ -211,6 +211,21 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
 .log-line.warn .log-type, .log-line.warn .log-msg { color: var(--warn); }
 .log-line.ok .log-type { color: var(--ok); }
 .log-line.frame .log-type { color: #67e8f9; }
+.anomaly-list { display: grid; gap: 6px; margin-top: 8px; max-height: 180px; overflow: auto; }
+.anomaly-item {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(251,191,36,.35);
+  background: rgba(251,191,36,.08);
+  color: #fde68a;
+  word-break: break-word;
+}
+.anomaly-item.error { border-color: rgba(248,113,113,.45); background: rgba(248,113,113,.1); color: #fecaca; }
+.anomaly-empty { color: var(--muted); font-size: 12px; }
+.kv-block.alert { border-color: rgba(248,113,113,.45); color: #fecaca; }
 
 @media (max-width: 1180px) {
   .layout { grid-template-columns: 340px minmax(0, 1fr); }

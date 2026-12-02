@@ -50,10 +50,33 @@ class RunConfig:
     drop_budget_per_second: float = 8.0
     drop_burst: int = 16
     max_leases: int = 6
+    weight_mode: str = "auto"
+    consumer_release_lag_ms: float = 0.0
+    copy_pool_slots: int = 4
+    stop_delay_ms: float = 0.0
+    stop_after_video: int = 0
     output_root: str = "runtime_outputs"
     run_id: Optional[str] = None
     enable_recording: bool = True
     open_browser: bool = False
+
+    # Device: how many capture blocks the simulated hardware actually exposes.
+    # ``None`` keeps the legacy per-device vendor pool; 1 or 2 exercises the
+    # "only two blocks, slow consumer crosses the next callback" scenario.
+    device_slots: Optional[int] = None
+
+    # How long the device producer is allowed to wait for a free block. A
+    # positive value turns "pool exhausted" into measured callback head-blocking
+    # instead of an immediate failure.
+    capture_wait_ms: float = 0.0
+
+    # Recording uses its own archive memory; preview borrows device blocks or an
+    # independently-budgeted copy pool.
+    record_copy_pool_slots: int = 16
+
+    # When set, every eligible video/audio callback re-reads the retained frame
+    # after the configured lag to prove ownership (or detect a violation).
+    audio_release_lag_ms: float = 0.0
 
     def output_dir(self) -> Path:
         root = Path(self.output_root)
@@ -83,6 +106,12 @@ class Packet:
     samples_per_channel: int = 0
     presentation_ns: Optional[int] = None
     released: bool = False
+    # lease: a retained read-only claim on a device block.
+    # copy:  a detached byte payload in an independently-budgeted copy pool.
+    lease_term_ns: Optional[int] = None
+    copy_handle: Optional[int] = None
+    release_fn: Any = None
+    drop_reason: Optional[str] = None
 
     def view(self) -> memoryview:
         if self.lease is not None:
@@ -95,10 +124,24 @@ class Packet:
         if self.released:
             return
         self.released = True
+        if self.release_fn is not None:
+            try:
+                self.release_fn(self)
+            except Exception:
+                pass
         if self.lease is not None:
             self.lease.release()
             self.lease = None
+        self.copy_handle = None
         self.payload = None
+
+    @property
+    def residency_kind(self) -> str:
+        if self.lease is not None:
+            return "device-lease"
+        if self.payload is not None:
+            return "detached-copy"
+        return "none"
 
     def metadata(self) -> dict[str, Any]:
         return {

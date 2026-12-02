@@ -100,13 +100,17 @@ class PanelServer:
         allowed = {
             "device_id", "rhythm", "slow_render_ms", "preview_queue_max",
             "drop_budget_per_second", "drop_burst", "max_leases",
-            "retention_mode", "enable_recording",
+            "retention_mode", "enable_recording", "weight_mode",
+            "consumer_release_lag_ms", "copy_pool_slots", "device_slots",
+            "capture_wait_ms", "stop_after_video", "stop_delay_ms",
         }
         kwargs = {key: value for key, value in body.items() if key in allowed}
         if "device_id" not in kwargs:
             kwargs["device_id"] = "label-320"
         if "rhythm" not in kwargs:
             kwargs["rhythm"] = "jitter"
+        if "weight_mode" not in kwargs and "retention_mode" not in kwargs:
+            kwargs["weight_mode"] = "auto"
         output_root = body.get("output_root") or str(Path.cwd() / "runtime_outputs" / "panel")
         run_id = body.get("run_id") or f"panel-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
         config = RunConfig(output_root=output_root, run_id=run_id, **kwargs)
@@ -116,7 +120,18 @@ class PanelServer:
                 raise RuntimeError("capture is already active; stop it before starting another session")
             self.kernel = kernel
         kernel.start()
-        return {"ok": True, "status": kernel.snapshot()}
+        snapshot = kernel.snapshot()
+        if snapshot["device_runtime"].get("head_blocked_total"):
+            self.bus.publish(
+                "anomaly",
+                {
+                    "code": "callback_head_blocked",
+                    "severity": "warn",
+                    "message": "producer crossed into the next callback; device blocks were retained",
+                    "detail": snapshot["device_runtime"]["head_blocked"],
+                },
+            )
+        return {"ok": True, "status": snapshot}
 
     def stop_capture(self) -> dict[str, Any]:
         with self.kernel_lock:

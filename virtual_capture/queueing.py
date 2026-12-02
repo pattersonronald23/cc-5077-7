@@ -4,7 +4,7 @@ import threading
 from collections import deque
 from typing import Callable, Optional
 
-from .model import Packet
+from .model import Packet, now_ns
 
 
 class StageQueue:
@@ -54,6 +54,28 @@ class StageQueue:
 
             self.rejected_full += 1
             return "full", None
+
+    def offer_blocking(
+        self, packet: Packet, timeout: float = 2.0
+    ) -> tuple[str, Optional[Packet]]:
+        """Enqueue, blocking while full instead of dropping.
+
+        Used only by the archive path: losing a recorder frame breaks the
+        required order guarantee, so a full recording queue exerts backpressure
+        on the callback rather than silently rejecting.
+        """
+        deadline = now_ns() + int(max(0.0, timeout) * 1_000_000_000)
+        with self._condition:
+            while len(self._items) >= self.maxsize:
+                remaining_ns = deadline - now_ns()
+                if remaining_ns <= 0:
+                    self.rejected_full += 1
+                    return "full_after_timeout", None
+                self._condition.wait(remaining_ns / 1_000_000_000)
+            self._items.append(packet)
+            self.accepted += 1
+            self._condition.notify()
+            return "queued", None
 
     def get(self, timeout: float = 0.05) -> Optional[Packet]:
         with self._condition:

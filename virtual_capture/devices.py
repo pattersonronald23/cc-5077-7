@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable
+from dataclasses import dataclass, field
 
-from .buffers import BufferPool, BufferRef
+from .buffers import BufferExhausted, BufferPool, BufferRef
 from .model import DeviceProfile, now_ns
 from .patterns import render_audio_block, render_video_frame
 
@@ -14,6 +15,93 @@ class VirtualDeviceError(RuntimeError):
 
 class DeviceCallbackFailure(VirtualDeviceError):
     pass
+
+
+@dataclass
+class CallbackObservation:
+    """One callback's head/tail timings, used to prove head blocking."""
+
+    stream: str
+    seq: int
+    checkout_wait_ms: float
+    callback_start_ns: int
+    callback_end_ns: int
+    wait_ns: int
+
+    @property
+    def callback_ms(self) -> float:
+        return (self.callback_end_ns - self.callback_start_ns) / 1_000_000.0
+
+    @property
+    def tail_ms(self) -> float:
+        # tail = callback body cost minus the head-block wait spent on a block
+        # that was not free when the callback opened.
+        return max(0.0, self.callback_ms - self.checkout_wait_ms)
+
+
+@dataclass
+class DeviceRuntime:
+    """Observability for the device producer and its callback head."""
+
+    wait_timeout_s: float = 0.0
+    observations: list[CallbackObservation] = field(default_factory=list)
+    callbacks_started: int = 0
+    callbacks_completed: int = 0
+    head_blocked: dict[str, int] = field(default_factory=lambda: {"video": 0, "audio": 0})
+    head_wait_total_ns: dict[str, int] = field(default_factory=lambda: {"video": 0, "audio": 0})
+    head_wait_max_ns: dict[str, int] = field(default_factory=lambda: {"video": 0, "audio": 0})
+    exhausted: int = 0
+
+    def record(self, observation: CallbackObservation) -> None:
+        self.observations.append(observation)
+
+    def record_wait(self, stream: str, wait_ns: int) -> None:
+        # Sub-0.1ms waits are lock jitter, not a callback that crossed into the
+        # next interval because all device blocks were retained.
+        if wait_ns < 100_000:
+            return
+        self.head_blocked[stream] += 1
+        self.head_wait_total_ns[stream] += wait_ns
+        self.head_wait_max_ns[stream] = max(self.head_wait_max_ns[stream], wait_ns)
+
+    def summary(self) -> dict:
+        tails = [o.tail_ms for o in self.observations]
+        heads = [o.checkout_wait_ms for o in self.observations]
+        video_order = [o.seq for o in self.observations if o.stream == "video"]
+        audio_order = [o.seq for o in self.observations if o.stream == "audio"]
+        out_of_order = [
+            stream for stream, order in (("video", video_order), ("audio", audio_order))
+            for i in range(1, len(order)) if order[i] <= order[i - 1]
+        ]
+        return {
+            "callbacks_started": self.callbacks_started,
+            "callbacks_completed": self.callbacks_completed,
+            "head_blocked": dict(self.head_blocked),
+            "head_blocked_total": sum(self.head_blocked.values()),
+            "head_wait_total_ms": {
+                k: round(v / 1_000_000, 3) for k, v in self.head_wait_total_ns.items()
+            },
+            "head_wait_max_ms": {
+                k: round(v / 1_000_000, 3) for k, v in self.head_wait_max_ns.items()
+            },
+            "callback_tail_p50_ms": round(_percentile(tails, 50), 3) if tails else 0.0,
+            "callback_tail_p95_ms": round(_percentile(tails, 95), 3) if tails else 0.0,
+            "callback_tail_max_ms": round(max(tails), 3) if tails else 0.0,
+            "head_wait_p95_ms": round(_percentile(heads, 95), 3) if heads else 0.0,
+            "callback_order_violations": len(out_of_order),
+            "waited_callback_samples": [o.seq for o in self.observations if o.wait_ns > 0],
+        }
+
+
+def _percentile(values: list[float], pct: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    rank = (len(ordered) - 1) * (pct / 100.0)
+    low = int(rank)
+    high = min(len(ordered) - 1, low + 1)
+    frac = rank - low
+    return ordered[low] + (ordered[high] - ordered[low]) * frac
 
 
 VIRTUAL_DEVICES: list[DeviceProfile] = [
@@ -96,10 +184,44 @@ def video_interval_seconds(seq: int, rhythm: str, profile: DeviceProfile) -> flo
     return 1.0 / max(1, profile.video_fps)
 
 
+def callback_interval_seconds(
+    seq: int, rhythm: str, profile: DeviceProfile, kind: str = "video"
+) -> float:
+    if kind == "video":
+        return video_interval_seconds(seq, rhythm, profile)
+    return profile.audio_block_ms / 1000.0
+
+
+def checkout_with_wait(
+    pool: BufferPool,
+    seq: int,
+    required_size: int,
+    wait_s: float,
+    stop_event: threading.Event,
+) -> tuple["BufferSlot", int]:
+    """Check out a block and return ``(slot, wait_ns)``.
+
+    ``wait_s`` > 0 lets the producer cross into the next callback interval when
+    no block is free; this is the measured head-blocking path.
+    """
+    started_ns = now_ns()
+    if wait_s <= 0:
+        slot = pool.checkout(seq, required_size)
+    else:
+        slot = pool.checkout_wait(seq, required_size, wait_s, stop_event)
+    return slot, now_ns() - started_ns
+
+
 class VirtualCaptureDevice:
     """Software device that produces real pixel/PCM payloads on callback threads."""
 
-    def __init__(self, profile: DeviceProfile, rhythm: str = "steady") -> None:
+    def __init__(
+        self,
+        profile: DeviceProfile,
+        rhythm: str = "steady",
+        *,
+        wait_timeout_s: float = 0.0,
+    ) -> None:
         self.profile = profile
         self.rhythm = rhythm
         self.stop_event = threading.Event()
@@ -108,6 +230,7 @@ class VirtualCaptureDevice:
         self.last_error: BaseException | None = None
         self.video_callbacks = 0
         self.audio_callbacks = 0
+        self.runtime = DeviceRuntime(wait_timeout_s=wait_timeout_s)
 
     def start(
         self,
@@ -140,6 +263,9 @@ class VirtualCaptureDevice:
         if self.audio_thread is not None:
             self.audio_thread.join(timeout)
 
+    def threads(self) -> list[threading.Thread]:
+        return [t for t in (self.video_thread, self.audio_thread) if t is not None]
+
     def _report_error(self, on_error: DeviceErrorCallback | None, exc: BaseException) -> None:
         self.last_error = exc
         if on_error is not None:
@@ -157,13 +283,36 @@ class VirtualCaptureDevice:
             captured_ns = now_ns()
             ref: BufferRef | None = None
             try:
-                slot = pool.checkout(seq, self.profile.video_frame_size)
+                slot, wait_ns = checkout_with_wait(
+                    pool, seq, self.profile.video_frame_size,
+                    self.runtime.wait_timeout_s, self.stop_event,
+                )
+                if wait_ns > 0:
+                    self.runtime.record_wait("video", wait_ns)
                 frame = render_video_frame(self.profile, seq)
                 slot.data[: self.profile.video_frame_size] = frame
                 slot.valid_size = self.profile.video_frame_size
                 ref = pool.make_ref(slot)
+                callback_start_ns = now_ns()
+                self.runtime.callbacks_started += 1
                 on_video(ref, seq, captured_ns)
                 self.video_callbacks += 1
+                self.runtime.callbacks_completed += 1
+                self.runtime.record(CallbackObservation(
+                    stream="video", seq=seq,
+                    checkout_wait_ms=wait_ns / 1_000_000.0,
+                    callback_start_ns=callback_start_ns,
+                    callback_end_ns=now_ns(),
+                    wait_ns=wait_ns,
+                ))
+            except BufferExhausted as exc:
+                # A block-starved producer while a stop is in progress is the
+                # expected shutdown race, not an injected device failure.
+                if self.stop_event.is_set():
+                    self.runtime.exhausted += 1
+                    return
+                self._report_error(on_error, exc)
+                return
             except BaseException as exc:  # Keep the device thread's failure explicit.
                 self._report_error(on_error, exc)
                 return
@@ -195,13 +344,34 @@ class VirtualCaptureDevice:
             captured_ns = now_ns()
             ref: BufferRef | None = None
             try:
-                slot = pool.checkout(seq, self.profile.audio_block_bytes)
+                slot, wait_ns = checkout_with_wait(
+                    pool, seq, self.profile.audio_block_bytes,
+                    self.runtime.wait_timeout_s, self.stop_event,
+                )
+                if wait_ns > 0:
+                    self.runtime.record_wait("audio", wait_ns)
                 pcm = render_audio_block(self.profile, seq)
                 slot.data[: self.profile.audio_block_bytes] = pcm
                 slot.valid_size = self.profile.audio_block_bytes
                 ref = pool.make_ref(slot)
+                callback_start_ns = now_ns()
+                self.runtime.callbacks_started += 1
                 on_audio(ref, seq, captured_ns)
                 self.audio_callbacks += 1
+                self.runtime.callbacks_completed += 1
+                self.runtime.record(CallbackObservation(
+                    stream="audio", seq=seq,
+                    checkout_wait_ms=wait_ns / 1_000_000.0,
+                    callback_start_ns=callback_start_ns,
+                    callback_end_ns=now_ns(),
+                    wait_ns=wait_ns,
+                ))
+            except BufferExhausted as exc:
+                if self.stop_event.is_set():
+                    self.runtime.exhausted += 1
+                    return
+                self._report_error(on_error, exc)
+                return
             except BaseException as exc:
                 self._report_error(on_error, exc)
                 return

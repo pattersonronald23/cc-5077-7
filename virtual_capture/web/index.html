@@ -39,17 +39,53 @@
       </label>
 
       <label class="field">
-        <span>缓冲保留策略</span>
+        <span>交付策略（引用计数租约 vs 有界复制）</span>
+        <select id="weightSelect">
+          <option value="auto">auto · 按剩余租期/用途选择租约、复制或跳过</option>
+          <option value="lease">lease · 异步租用采集块（消费方持有）</option>
+          <option value="copy">copy · 回调内复制到独立池（兑现即归还块）</option>
+        </select>
+      </label>
+
+      <label class="field">
+        <span>缓冲保留策略（旧选择器）</span>
         <select id="retentionSelect">
-          <option value="auto">auto · 按压力选择租约/拷贝</option>
+          <option value="auto">auto · 跟随交付策略</option>
           <option value="lease">lease · 强制持有租约</option>
           <option value="copy">copy · 回调内拷贝脱离</option>
         </select>
       </label>
 
       <label class="field">
+        <span>虚拟设备暴露采集块数</span>
+        <select id="deviceSlots">
+          <option value="0">按设备默认（8 视频 / 16 音频）</option>
+          <option value="2">2 块 · 慢消费者跨过下一回调</option>
+        </select>
+      </label>
+
+      <label class="field">
+        <span>消费方释放延迟 <b id="releaseLagValue">0 ms</b></span>
+        <input id="releaseLag" type="range" min="0" max="300" step="10" value="0">
+      </label>
+
+      <label class="field">
+        <span>回调头等待上限 <b id="captureWaitValue">0 ms</b></span>
+        <input id="captureWait" type="range" min="0" max="400" step="10" value="0">
+      </label>
+
+      <label class="field">
         <span>预览丢帧预算（令牌/秒）</span>
         <input id="dropBudget" type="number" min="0" max="200" step="1" value="20">
+      </label>
+
+      <label class="field">
+        <span>中途停止（回调序号）</span>
+        <select id="stopAfterSelect">
+          <option value="0">关闭 · 由按钮停止</option>
+          <option value="8">第 8 个视频回调后自动停止</option>
+          <option value="16">第 16 个视频回调后自动停止</option>
+        </select>
       </label>
 
       <div class="button-row">
@@ -65,8 +101,10 @@
 
       <div class="path-diagram">
         <strong>真实数据路径</strong>
-        <code>设备线程 → CallbackRef（仅回调有效）→ 序号/条码检查 → copy 或 BufferLease → 有界队列 → Canvas / 音频表</code>
-        <code>同一回调 → record 队列 → recording.avi + audio.wav + JSONL 时间线</code>
+        <code>设备线程 → CallbackRef（仅回调有效）→ 序号/条码检查 → 租约(剩余租期) / 复制(独立池) / 跳过 → 有界队列 → Canvas / 音频表</code>
+        <code>同一回调 → 归档编码：自己的复制池或租约，不跳过帧、保持帧序 → recording.avi + audio.wav + JSONL</code>
+        <code>实验口径：回调头等待=块被占满；回调尾=回调体成本；峰值驻留=设备块/复制池占用峰值</code>
+        <code>回调头等待上限=0 时块被占满立即失败；调大后能看到回调线程阻塞多久</code>
       </div>
     </section>
 
@@ -110,6 +148,10 @@
       <div id="queueStats" class="kv-block">等待内核数据…</div>
       <h3>策略与工作线程</h3>
       <div id="policyStats" class="kv-block">等待内核数据…</div>
+
+      <h3>采集回调实时状态 / 异常</h3>
+      <div id="callbackStatus" class="kv-block">等待回调数据…</div>
+      <div id="anomalyList" class="anomaly-list"></div>
     </section>
 
     <section class="card log-card">

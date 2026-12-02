@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import threading
 import time
+import json
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Optional
 
-from .buffers import BufferPool, BufferRef
+from .buffers import BufferPool, BufferRef, DetachedCopyPool, LeaseExpiredError
 from .devices import VirtualCaptureDevice, get_device_profile
 from .media import AviWriter, JsonlWriter, WavWriter
 from .model import (
@@ -58,7 +59,23 @@ class PreviewSnapshot:
 
 
 class CaptureKernel:
-    """Owns devices, callback kernel, bounded queues, media writers and audit."""
+    """Owns devices, callback kernel, bounded queues, media writers and audit.
+
+    Two delivery strategies are wired behind one switch (``RunConfig.weight_mode``):
+
+    * ``lease`` / ``auto`` — consumers borrow the device's capture blocks. A
+      slow consumer keeps a block leased across the next callback, which either
+      exhausts the two exposed blocks (callback head blocking) or forces the
+      policy to copy/skip.
+    * ``copy`` — every consumer detaches the frame into an independently
+      budgeted copy pool inside the callback; the device blocks are returned
+      before the callback ends, at the cost of copy memory and a callback tail.
+
+    The kernel records the evidence for both: callback head/tail latency,
+    device-block peak residency, detached-copy peak bytes, and frame-ownership
+    violations (a retained block whose generation/content no longer matches the
+    frame it claims to hold).
+    """
 
     def __init__(self, config: Optional[RunConfig] = None, bus: Optional[SignalBus] = None) -> None:
         config = config or RunConfig()
@@ -76,11 +93,43 @@ class CaptureKernel:
         self.stopped_ns: Optional[int] = None
         self.last_report: Optional[dict[str, Any]] = None
 
+        video_slots = config.device_slots if config.device_slots else self.profile.video_pool_slots
+        audio_slots = config.device_slots if config.device_slots else self.profile.audio_pool_slots
         self.video_pool = BufferPool(
-            "video", self.profile.video_pool_slots, self.profile.video_frame_size
+            "video", video_slots, self.profile.video_frame_size, role="device", proof=True
         )
         self.audio_pool = BufferPool(
-            "audio", self.profile.audio_pool_slots, self.profile.audio_block_bytes
+            "audio", audio_slots, self.profile.audio_block_bytes, role="device", proof=True
+        )
+        # Detached copy memory used by consumers that must not pin device blocks.
+        self.video_copy_pool = DetachedCopyPool(
+            "video-copy",
+            max(1, config.copy_pool_slots) * self.profile.video_frame_size,
+            max_items=max(2, config.copy_pool_slots),
+            role="consumer-copy",
+        )
+        self.audio_copy_pool = DetachedCopyPool(
+            "audio-copy",
+            max(2, config.copy_pool_slots * 4) * self.profile.audio_block_bytes,
+            max_items=max(4, config.copy_pool_slots * 4),
+            role="consumer-copy",
+        )
+        # Archiving keeps order on its own copy budget, independent of the
+        # preview copy pool and of the two device blocks. Sized to absorb a
+        # slow encoder without dropping frames.
+        record_slots = max(16, config.record_copy_pool_slots)
+        record_audio_slots = max(32, config.record_copy_pool_slots * 4)
+        self.record_video_copy_pool = DetachedCopyPool(
+            "record-video-copy",
+            record_slots * self.profile.video_frame_size,
+            max_items=record_slots,
+            role="archive-copy",
+        )
+        self.record_audio_copy_pool = DetachedCopyPool(
+            "record-audio-copy",
+            record_audio_slots * self.profile.audio_block_bytes,
+            max_items=record_audio_slots,
+            role="archive-copy",
         )
         self.policy = BudgetedLeasePolicy(config)
         self.video_guard = SequenceGuard("video")
@@ -90,6 +139,12 @@ class CaptureKernel:
         self.audio_callbacks = 0
         self.sequence_gaps = 0
         self.sequence_errors = 0
+        self.ownership_violations = 0
+        self.archive_frames_dropped = 0
+        self.preview_frames_skipped = 0
+        self.callback_deadline_misses = 0
+        self.stop_race_exceptions = 0
+        self._device_block_starts: dict[str, int] = {}
 
         self._latest_lock = threading.Lock()
         self.latest_preview: Optional[PreviewSnapshot] = None
@@ -111,11 +166,25 @@ class CaptureKernel:
         self._stats_stop = threading.Event()
         self._stats_thread: Optional[threading.Thread] = None
         self._stop_started = False
+        self._anomalies: list[dict[str, Any]] = []
+
+    # ------------------------------------------------------------------ state
 
     def _set_state(self, state: str, **payload: Any) -> None:
         with self._state_lock:
             self.state = state
         self.bus.publish("state", {"state": state, **payload})
+
+    def _anomaly(self, code: str, severity: str, message: str, **detail: Any) -> None:
+        entry = {"code": code, "severity": severity, "message": message, "detail": detail}
+        self._anomalies.append(entry)
+        self.bus.publish("anomaly", entry)
+
+    def anomalies(self) -> list[dict[str, Any]]:
+        with self._state_lock:
+            return list(self._anomalies)
+
+    # --------------------------------------------------------------- lifecycle
 
     def start(self) -> dict[str, Any]:
         with self._state_lock:
@@ -138,7 +207,10 @@ class CaptureKernel:
 
             self.preview_queue = StageQueue("video-preview", self.config.preview_queue_max)
             self.audio_preview_queue = StageQueue("audio-preview", 32)
-            self.record_queue = StageQueue("record", self.config.record_queue_max)
+            self.record_queue = (
+                StageQueue("record", self.config.record_queue_max)
+                if self.config.enable_recording else None
+            )
 
             self.preview_worker = PacketWorker(
                 "video-preview", self.preview_queue, self._render_video_preview,
@@ -148,15 +220,22 @@ class CaptureKernel:
                 "audio-preview", self.audio_preview_queue, self._render_audio_preview,
                 self._worker_error,
             )
-            self.record_worker = PacketWorker(
-                "record", self.record_queue, self._write_record_packet,
-                self._worker_error,
+            self.record_worker = (
+                PacketWorker(
+                    "record", self.record_queue, self._write_record_packet,
+                    self._worker_error,
+                )
+                if self.record_queue is not None else None
             )
             self.preview_worker.start()
             self.audio_preview_worker.start()
-            self.record_worker.start()
+            if self.record_worker is not None:
+                self.record_worker.start()
 
-            self.device = VirtualCaptureDevice(self.profile, self.config.rhythm)
+            self.device = VirtualCaptureDevice(
+                self.profile, self.config.rhythm,
+                wait_timeout_s=self.config.capture_wait_ms / 1000.0,
+            )
             self.device.start(
                 self.video_pool,
                 self.audio_pool,
@@ -178,6 +257,7 @@ class CaptureKernel:
                 output_dir=str(self.output_dir),
             )
             self.bus.publish("started", self.snapshot())
+            self.schedule_midstream_stop()
             return self.snapshot()
         except Exception as exc:
             self.fatal_error = f"{type(exc).__name__}: {exc}"
@@ -189,14 +269,31 @@ class CaptureKernel:
         with self._state_lock:
             if self.state in {"idle", "stopped"}:
                 return self.last_report or self.snapshot()
-            if self._stop_started and self.last_report is not None:
-                return self.last_report
-            self._stop_started = True
-            self._set_state("stopping")
+            if self._stop_started:
+                is_stop_owner = False
+                existing = self.last_report
+            else:
+                is_stop_owner = True
+                existing = None
+                self._stop_started = True
+                self._set_state("stopping")
+        if not is_stop_owner:
+            # A concurrent caller (e.g. the mid-stream stop racing the UI) waits
+            # for the owner's drain instead of reporting "stopped" early.
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline and self.last_report is None:
+                time.sleep(0.05)
+            return self.last_report or existing or self.snapshot()
 
         try:
             if self.device is not None:
-                self.device.stop(timeout=min(2.0, timeout))
+                # Stopping the device only signals its callback thread; a callback
+                # already inside _deliver (possibly waiting on a full block/queue)
+                # can still push packets into the workers. Join it before we drain
+                # the queues or close the writers.
+                self.device.stop(timeout=max(2.0, min(5.0, timeout)))
+                for thread in self.device.threads():
+                    thread.join(timeout=max(1.0, min(5.0, timeout)))
 
             self._stats_stop.set()
             if self._stats_thread is not None:
@@ -204,15 +301,40 @@ class CaptureKernel:
 
             for worker in (self.preview_worker, self.audio_preview_worker, self.record_worker):
                 if worker is not None:
-                    worker.stop(timeout=min(5.0, timeout))
+                    # Workers drain their queue after stop_event, so the timeout
+                    # must cover the slowest handler (render/copy delay) or the
+                    # writer would close while a packet is still being written.
+                    worker.stop(timeout=max(5.0, min(15.0, timeout)))
 
             self.video_pool.wait_until_free(timeout=min(3.0, timeout))
             self.audio_pool.wait_until_free(timeout=min(3.0, timeout))
-            self._close_runtime_resources()
+            for pool in (
+                self.video_copy_pool, self.audio_copy_pool,
+                self.record_video_copy_pool, self.record_audio_copy_pool,
+            ):
+                pool.drain()
+            stuck = [
+                worker.name for worker in (self.preview_worker, self.audio_preview_worker, self.record_worker)
+                if worker is not None and worker.thread.is_alive()
+            ]
+            if stuck:
+                self._anomaly(
+                    "worker_drain_timeout", "warn",
+                    f"workers still alive after stop timeout: {', '.join(stuck)}; writers not closed",
+                    workers=stuck,
+                )
+            else:
+                self._close_runtime_resources()
 
             audit = {
                 "video": self.video_pool.audit(),
                 "audio": self.audio_pool.audit(),
+                "copy_pools": {
+                    "video": self.video_copy_pool.audit(),
+                    "audio": self.audio_copy_pool.audit(),
+                    "record_video": self.record_video_copy_pool.audit(),
+                    "record_audio": self.record_audio_copy_pool.audit(),
+                },
                 "no_open_leases": self.video_pool.active_lease_count() == 0
                 and self.audio_pool.active_lease_count() == 0,
                 "all_slots_free": self.video_pool.audit()["all_free"]
@@ -221,6 +343,18 @@ class CaptureKernel:
             report: dict[str, Any] = {"ok": False, "audit": audit}
             if self.config.enable_recording:
                 report = verify_session(self.output_dir, audit=audit)
+            report["experiment"] = self.experiment_metrics()
+            report["anomalies"] = self.anomalies()
+            if self.anomalies():
+                # The on-disk verification.json is what an operator reads after
+                # the panel closes; anomalies must survive there, not only in RAM.
+                try:
+                    (self.output_dir / "verification.json").write_text(
+                        json.dumps(report, ensure_ascii=False, indent=2, default=str),
+                        encoding="utf-8",
+                    )
+                except OSError:
+                    pass
             self.last_report = report
             self.stopped_ns = now_ns()
             final_state = "error" if self.fatal_error else "stopped"
@@ -278,8 +412,11 @@ class CaptureKernel:
         except Exception as stop_exc:
             self.bus.publish("stop_failed", {"error": str(stop_exc), "cause": str(exc)})
 
+    # --------------------------------------------------------------- callbacks
+
     def _handle_video_callback(self, ref: BufferRef, seq: int, captured_ns: int) -> None:
         arrived_ns = now_ns()
+        callback_start_ns = arrived_ns
         view = ref.view()
         checksum = crc32(view)
         try:
@@ -289,6 +426,7 @@ class CaptureKernel:
             check = self.video_guard.observe(seq, embedded_seq)
         except WrongFrameError as exc:
             self.sequence_errors += 1
+            self._anomaly("sequence_error", "error", str(exc), stream="video", seq=seq)
             record = CallbackRecord(
                 stream="video", seq=seq, device_id=self.profile.device_id,
                 captured_ns=captured_ns, arrived_ns=arrived_ns,
@@ -305,6 +443,15 @@ class CaptureKernel:
             self.bus.publish(
                 "sequence_gap", {"stream": "video", "seq": seq, "gap": check.gap}
             )
+
+        proof = {
+            "generation": ref.generation,
+            "stream": "video",
+            "seq": seq,
+            "checksum": checksum,
+            "size": ref.slot.valid_size,
+        }
+        self.video_pool.attach_proof(ref.slot, proof)
 
         self.video_callbacks += 1
         record = CallbackRecord(
@@ -326,8 +473,10 @@ class CaptureKernel:
             consumer="video-preview",
             queue=self.preview_queue,
             pool=self.video_pool,
+            copy_pool=self.video_copy_pool,
             drop_oldest=True,
             lag_ms=self.config.slow_render_ms,
+            proof=proof,
         )
         self._deliver(
             record,
@@ -335,8 +484,11 @@ class CaptureKernel:
             consumer="record",
             queue=self.record_queue,
             pool=self.video_pool,
+            copy_pool=self.record_video_copy_pool,
             drop_oldest=False,
             lag_ms=0.0,
+            proof=proof,
+            independent_copy=True,
         )
         self._write_callback_record(record)
         self.bus.publish("callback", record.to_dict())
@@ -347,6 +499,15 @@ class CaptureKernel:
         check = self.audio_guard.observe(seq)
         if check.gap:
             self.sequence_gaps += check.gap
+
+        proof = {
+            "generation": ref.generation,
+            "stream": "audio",
+            "seq": seq,
+            "checksum": checksum,
+            "size": ref.slot.valid_size,
+        }
+        self.audio_pool.attach_proof(ref.slot, proof)
 
         self.audio_callbacks += 1
         record = CallbackRecord(
@@ -368,8 +529,10 @@ class CaptureKernel:
             consumer="audio-preview",
             queue=self.audio_preview_queue,
             pool=self.audio_pool,
+            copy_pool=self.audio_copy_pool,
             drop_oldest=True,
             lag_ms=0.0,
+            proof=proof,
         )
         self._deliver(
             record,
@@ -377,11 +540,17 @@ class CaptureKernel:
             consumer="record",
             queue=self.record_queue,
             pool=self.audio_pool,
+            copy_pool=self.record_audio_copy_pool,
             drop_oldest=False,
             lag_ms=0.0,
+            proof=proof,
+            independent_copy=True,
         )
         self._write_callback_record(record)
         self.bus.publish("callback", record.to_dict())
+
+    def _devices_slots_available(self, pool: BufferPool) -> int:
+        return pool.free_slot_count()
 
     def _deliver(
         self,
@@ -391,30 +560,101 @@ class CaptureKernel:
         consumer: str,
         queue: Optional[StageQueue],
         pool: BufferPool,
+        copy_pool: DetachedCopyPool,
         drop_oldest: bool,
         lag_ms: float,
+        proof: dict,
+        independent_copy: bool = False,
     ) -> None:
         if queue is None:
             return
         depth = queue.qsize()
         active_leases = pool.active_lease_count()
+        term_ns = self.policy.lease_term_ns(consumer)
         retention, reason = self.policy.choose_retention(
             consumer=consumer,
             queue_depth=depth,
             queue_max=queue.maxsize,
             active_leases=active_leases,
             consumer_lag_ms=lag_ms,
+            lease_remaining_ms=term_ns / 1_000_000.0,
+            device_slots_available=self._devices_slots_available(pool),
+            device_slot_count=len(pool.slots),
         )
-        packet = self._build_packet(record, ref, consumer, retention)
+
+        if retention == "skip":
+            if consumer in self.policy.PREVIEW_CONSUMERS:
+                self.preview_frames_skipped += 1
+            else:
+                self.archive_frames_dropped += 1
+            self._anomaly(
+                "preview_frame_skipped", "warn",
+                f"{consumer} skipped seq={record.seq}: {reason}",
+                consumer=consumer, seq=record.seq, reason=reason,
+            )
+            record.decisions.append(
+                RetentionDecision(
+                    consumer=consumer,
+                    action="skipped",
+                    retention="skip",
+                    reason=reason,
+                    queue_depth=depth,
+                    active_leases=active_leases,
+                    budget_remaining=self.policy.budget_for(consumer).remaining(),
+                    dropped_seq=record.seq,
+                )
+            )
+            return
+
+        packet = self._build_packet(
+            record, ref, consumer, retention, proof, copy_pool,
+            term_ns=term_ns, independent_copy=independent_copy,
+        )
+        if packet is None:
+            self.preview_frames_skipped += 1 if consumer in self.policy.PREVIEW_CONSUMERS else 0
+            self.archive_frames_dropped += 1 if consumer in self.policy.ARCHIVE_CONSUMERS else 0
+            record.decisions.append(
+                RetentionDecision(
+                    consumer=consumer,
+                    action="copy_refused",
+                    retention="copy",
+                    reason=reason + "+copy-pool-full",
+                    queue_depth=depth,
+                    active_leases=active_leases,
+                    budget_remaining=self.policy.budget_for(consumer).remaining(),
+                    dropped_seq=record.seq,
+                )
+            )
+            if consumer in self.policy.ARCHIVE_CONSUMERS:
+                self._anomaly(
+                    "archive_frame_lost", "error",
+                    f"archive copy pool refused seq={record.seq}",
+                    consumer=consumer, seq=record.seq,
+                )
+            return
+
         status, dropped = queue.offer(
             packet,
             drop_oldest=drop_oldest,
             budget_consumer=self.policy.budget_for(consumer),
         )
-        if status == "full":
+        if consumer in self.policy.ARCHIVE_CONSUMERS:
+            # The archive contract is frame order, not lowest latency. If its
+            # queue is momentarily full, apply backpressure instead of dropping.
+            status2, dropped2 = queue.offer_blocking(packet, timeout=1.5) \
+                if status == "full" else (status, dropped)
+            status, dropped = status2, dropped2
+        if status == "full" or status == "full_after_timeout":
             packet.release()
-            action = "rejected"
+            action = "rejected" if status == "full" else "rejected_after_timeout"
             dropped_seq = None
+            if consumer in self.policy.ARCHIVE_CONSUMERS:
+                self.archive_frames_dropped += 1
+                self._anomaly(
+                    "archive_frame_rejected", "error",
+                    f"archive queue full, seq={record.seq} rejected ({status})",
+                    consumer=consumer, seq=record.seq,
+                )
         elif status == "dropped_oldest":
             action = "dropped_oldest_queued"
             dropped_seq = dropped.seq if dropped is not None else None
@@ -434,10 +674,21 @@ class CaptureKernel:
                 dropped_seq=dropped_seq,
             )
         )
+        if consumer in self.policy.ARCHIVE_CONSUMERS and status in {"queued", "dropped_oldest"}:
+            self.policy.note_archive_kept()
 
     def _build_packet(
-        self, record: CallbackRecord, ref: BufferRef, consumer: str, retention: str
-    ) -> Packet:
+        self,
+        record: CallbackRecord,
+        ref: BufferRef,
+        consumer: str,
+        retention: str,
+        proof: dict,
+        copy_pool: DetachedCopyPool,
+        *,
+        term_ns: int,
+        independent_copy: bool,
+    ) -> Optional[Packet]:
         is_video = record.stream == "video"
         packet = Packet(
             stream=record.stream,
@@ -458,27 +709,99 @@ class CaptureKernel:
             samples_per_channel=self.profile.audio_samples_per_channel if not is_video else 0,
         )
         if retention == "lease":
+            packet.lease_term_ns = term_ns
             packet.lease = ref.lease(
-                reason=f"{consumer}:{record.stream}#{record.seq}"
+                reason=f"{consumer}:{record.stream}#{record.seq}", term_ns=term_ns
             )
-        else:
-            packet.payload = ref.copy_bytes()
-        return packet
+            return packet
+
+        # copy: detach the frame into the consumer's independent copy memory.
+        payload = ref.copy_bytes()
+        held = copy_pool.offer(payload, proof)
+        if held is not None:
+            handle, detached, _ = held
+            packet.payload = detached
+            packet.copy_handle = handle
+            packet.release_fn = self._make_copy_release(copy_pool, held)
+            return packet
+
+        if consumer in self.policy.ARCHIVE_CONSUMERS:
+            # Archive must not skip: wait for its own copy budget to free up
+            # (bounded) instead of silently dropping the frame. The device block
+            # is released independently when the callback returns, so this wait
+            # cannot deadlock on the two device slots.
+            held = copy_pool.offer_blocking(payload, proof, timeout=2.0)
+        if held is not None:
+            handle, detached, _ = held
+            packet.payload = detached
+            packet.copy_handle = handle
+            packet.release_fn = self._make_copy_release(copy_pool, held)
+            return packet
+        return None
+
+    @staticmethod
+    def _make_copy_release(copy_pool: DetachedCopyPool, held: tuple[int, bytes, dict]):
+        def release(packet: Packet) -> None:
+            copy_pool.release(held)
+        return release
 
     def _write_callback_record(self, record: CallbackRecord) -> None:
         if self.callback_journal is not None:
             self.callback_journal.write(record.to_dict())
 
+    # --------------------------------------------------------------- consumers
+
+    def _consumer_delay(self, consumer: str) -> float:
+        if consumer == "video-preview":
+            return self.config.slow_render_ms / 1000.0
+        if consumer == "audio-preview":
+            return self.config.audio_release_lag_ms / 1000.0
+        return self.config.consumer_release_lag_ms / 1000.0
+
+    def _verify_packet_ownership(self, packet: Packet) -> None:
+        """Read the frame back and prove it still is the frame we queued."""
+        try:
+            view = packet.view()
+            actual = crc32(view)
+            if actual != packet.checksum:
+                self.ownership_violations += 1
+                pool = self.video_pool if packet.stream == "video" else self.audio_pool
+                pool.record_violation(
+                    packet.buffer_id, "content-mutated",
+                    {"seq": packet.seq, "checksum": packet.checksum},
+                    {"seq": packet.seq, "checksum": actual},
+                )
+                self._anomaly(
+                    "frame_ownership_violation", "error",
+                    f"{packet.consumer} read seq={packet.seq} with changed content",
+                    consumer=packet.consumer, seq=packet.seq,
+                    expected_checksum=packet.checksum, actual_checksum=actual,
+                )
+            if packet.lease is not None and packet.lease.expired():
+                # The frame is still the right frame, but the retained block is
+                # being held past its allowed term: record the violation.
+                self.ownership_violations += 1
+                self._anomaly(
+                    "lease_term_overrun", "warn",
+                    f"{packet.consumer} read seq={packet.seq} past lease term",
+                    consumer=packet.consumer, seq=packet.seq,
+                    term_ms=packet.lease_term_ns / 1_000_000,
+                )
+        except Exception:
+            pass
+
     def _render_video_preview(self, packet: Packet) -> None:
+        delay = self._consumer_delay(packet.consumer)
         view = packet.view()
         before = crc32(view)
-        if self.config.slow_render_ms > 0:
-            time.sleep(self.config.slow_render_ms / 1000.0)
-            after = crc32(packet.view())
-            if before != after:
-                raise RuntimeError(
-                    f"video buffer seq={packet.seq} changed while slow renderer read it"
-                )
+        if delay > 0:
+            time.sleep(delay)
+            self._verify_packet_ownership(packet)
+        after = crc32(packet.view())
+        if before != after:
+            raise RuntimeError(
+                f"video buffer seq={packet.seq} changed while slow renderer read it"
+            )
         presented_ns = now_ns()
         packet.presentation_ns = presented_ns
         pixels = bytes(packet.view())
@@ -502,11 +825,16 @@ class CaptureKernel:
                     **packet.metadata(),
                     "render_delay_ms": self.config.slow_render_ms,
                     "pixel_crc32": crc32(pixels),
+                    "residency": packet.residency_kind,
                 }
             )
         self.bus.publish("preview_frame", snapshot.public_dict())
 
     def _render_audio_preview(self, packet: Packet) -> None:
+        delay = self._consumer_delay(packet.consumer)
+        if delay > 0:
+            self._verify_packet_ownership(packet)
+            time.sleep(delay)
         pcm = bytes(packet.view())
         levels = analyze_audio_channels(pcm, self.profile)
         presented_ns = now_ns()
@@ -530,7 +858,15 @@ class CaptureKernel:
 
     def _write_record_packet(self, packet: Packet) -> None:
         if self.avi is None or self.wav is None or self.timeline_journal is None:
+            with self._state_lock:
+                shutting_down = self.state in {"stopping", "stopped", "error"}
+            if shutting_down:
+                return
             raise RuntimeError("recording writers are not open")
+        delay = self._consumer_delay(packet.consumer)
+        if delay > 0:
+            self._verify_packet_ownership(packet)
+            time.sleep(delay)
         view = packet.view()
         if packet.stream == "video":
             self.avi.write_video_frame(view, packet.width, packet.height)
@@ -540,6 +876,8 @@ class CaptureKernel:
         self.timeline_journal.write(
             {"stage": "muxed", "written_ns": now_ns(), **packet.metadata()}
         )
+
+    # --------------------------------------------------------------- reporting
 
     def latest_preview_dict(self) -> Optional[dict[str, Any]]:
         with self._latest_lock:
@@ -553,12 +891,72 @@ class CaptureKernel:
             time.sleep(interval)
         return predicate()
 
+    def schedule_midstream_stop(self) -> None:
+        """Stop capture in the middle of the stream (no graceful drain request).
+
+        This deliberately races the producer against shutdown so the experiment
+        can show callback head blocking and tail-frame completeness when the
+        operator stops mid-feed instead of letting the session finish.
+        """
+        if self.config.stop_after_video <= 0:
+            return
+
+        def worker() -> None:
+            self.wait_until(
+                lambda: self.video_callbacks >= self.config.stop_after_video,
+                timeout=10.0,
+            )
+            if self.config.stop_delay_ms > 0:
+                time.sleep(self.config.stop_delay_ms / 1000.0)
+            try:
+                self.stop(timeout=10.0)
+            except Exception as exc:
+                self.stop_race_exceptions += 1
+                self.bus.publish(
+                    "stop_race_exception", {"error": f"{type(exc).__name__}: {exc}"}
+                )
+
+        threading.Thread(target=worker, name="vcapture-midstream-stop", daemon=True).start()
+
+    def experiment_metrics(self) -> dict[str, Any]:
+        device_runtime = self.device.runtime.summary() if self.device else {}
+        copy_pools = {
+            "preview_video": self.video_copy_pool.audit(),
+            "preview_audio": self.audio_copy_pool.audit(),
+            "record_video": self.record_video_copy_pool.audit(),
+            "record_audio": self.record_audio_copy_pool.audit(),
+        }
+        return {
+            "weight_mode": self.config.weight_mode,
+            "device_slots": len(self.video_pool.slots),
+            "capture_wait_ms": self.config.capture_wait_ms,
+            "slow_render_ms": self.config.slow_render_ms,
+            "consumer_release_lag_ms": self.config.consumer_release_lag_ms,
+            "device": device_runtime,
+            "device_video_pool": self.video_pool.audit(),
+            "device_audio_pool": self.audio_pool.audit(),
+            "copy_pools": copy_pools,
+            "counts": {
+                "video_callbacks": self.video_callbacks,
+                "audio_callbacks": self.audio_callbacks,
+                "preview_frames_skipped": self.preview_frames_skipped,
+                "archive_frames_dropped": self.archive_frames_dropped,
+                "ownership_violations": self.ownership_violations,
+                "sequence_gaps": self.sequence_gaps,
+                "sequence_errors": self.sequence_errors,
+                "callback_deadline_misses": self.callback_deadline_misses,
+                "stop_race_exceptions": self.stop_race_exceptions,
+            },
+            "policy": self.policy.stats(),
+        }
+
     def snapshot(self) -> dict[str, Any]:
         with self._state_lock:
             state = self.state
             fatal_error = self.fatal_error
         with self._latest_lock:
             latest = self.latest_preview.metadata() if self.latest_preview else None
+        device_runtime = self.device.runtime.summary() if self.device else {}
         return {
             "state": state,
             "fatal_error": fatal_error,
@@ -569,10 +967,15 @@ class CaptureKernel:
                 "audio_callbacks": self.audio_callbacks,
                 "sequence_gaps": self.sequence_gaps,
                 "sequence_errors": self.sequence_errors,
+                "preview_frames_skipped": self.preview_frames_skipped,
+                "archive_frames_dropped": self.archive_frames_dropped,
+                "ownership_violations": self.ownership_violations,
             },
             "pools": {
                 "video": self.video_pool.audit(),
                 "audio": self.audio_pool.audit(),
+                "video_copy": self.video_copy_pool.audit(),
+                "audio_copy": self.audio_copy_pool.audit(),
             },
             "queues": [
                 queue.stats() for queue in (
@@ -596,9 +999,15 @@ class CaptureKernel:
             "policy": {
                 "copy_decisions": self.policy.copy_decisions,
                 "lease_decisions": self.policy.lease_decisions,
+                "skip_decisions": self.policy.skip_decisions,
+                "preview_skips": self.policy.preview_skips,
+                "archive_skips": self.policy.archive_skips,
+                "archive_order_protected": self.policy.archive_order_protected,
                 "preview_drop_budget": self.policy.preview_drop_budget.stats(),
                 "record_drop_budget": self.policy.record_drop_budget.stats(),
             },
+            "device_runtime": device_runtime,
+            "anomalies": self.anomalies(),
             "latest_preview": latest,
             "output_dir": str(self.output_dir),
             "files": sorted(p.name for p in self.output_dir.glob("*")) if self.output_dir.exists() else [],

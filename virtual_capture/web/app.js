@@ -8,6 +8,13 @@ const els = {
   slowRender: $('slowRender'),
   slowValue: $('slowValue'),
   retentionSelect: $('retentionSelect'),
+  weightSelect: $('weightSelect'),
+  deviceSlots: $('deviceSlots'),
+  releaseLag: $('releaseLag'),
+  releaseLagValue: $('releaseLagValue'),
+  captureWait: $('captureWait'),
+  captureWaitValue: $('captureWaitValue'),
+  stopAfterSelect: $('stopAfterSelect'),
   dropBudget: $('dropBudget'),
   startBtn: $('startBtn'),
   stopBtn: $('stopBtn'),
@@ -32,6 +39,8 @@ const els = {
   poolStats: $('poolStats'),
   queueStats: $('queueStats'),
   policyStats: $('policyStats'),
+  callbackStatus: $('callbackStatus'),
+  anomalyList: $('anomalyList'),
   eventLog: $('eventLog'),
   autoScroll: $('autoScroll'),
   clearLogBtn: $('clearLogBtn'),
@@ -79,6 +88,53 @@ function addLog(type, message, level = '') {
   }
 }
 
+function renderCallbackStatus(status) {
+  const dr = status.device_runtime || {};
+  const counts = status.counts || {};
+  const pools = status.pools || {};
+  const videoPool = pools.video || {};
+  const copy = pools.video_copy || {};
+  const blocked = dr.head_blocked_total ?? 0;
+  const tailP95 = dr.callback_tail_p95_ms ?? 0;
+  const tailMax = dr.callback_tail_max_ms ?? 0;
+  const live = status.state === 'running' || status.state === 'starting';
+  els.callbackStatus.className = 'kv-block';
+  const lines = [
+    `callbacks: video=${counts.video_callbacks ?? 0} audio=${counts.audio_callbacks ?? 0}  order_violations=${dr.callback_order_violations ?? 0}`,
+    `head_blocked: total=${blocked}  video=${dr.head_blocked?.video ?? 0} audio=${dr.head_blocked?.audio ?? 0}  max_wait=${(dr.head_wait_max_ms?.video ?? 0).toFixed(2)}ms`,
+    `callback tail: p95=${tailP95}ms max=${tailMax}ms`,
+    `device blocks: free=${videoPool.free_slots ?? '—'}/${videoPool.slot_count ?? '—'} retained=${videoPool.retained_slots ?? 0} leases=${videoPool.active_leases ?? 0} peak_resident=${videoPool.peak_resident_slots ?? 0}`,
+    `lease violations: term=${videoPool.term_violations ?? 0} late_release=${videoPool.late_releases ?? 0}  ownership=${counts.ownership_violations ?? 0}`,
+    `detached copy: peak_items=${copy.peak_items ?? 0} resident_items=${copy.resident_items ?? 0} refused=${copy.refused ?? 0}`,
+    `skips: preview=${counts.preview_frames_skipped ?? 0}  archive_dropped=${counts.archive_frames_dropped ?? 0}`,
+  ];
+  const alerting =
+    (counts.ownership_violations ?? 0) > 0 || (videoPool.term_violations ?? 0) > 0 ||
+    (counts.archive_frames_dropped ?? 0) > 0;
+  if (alerting) els.callbackStatus.classList.add('alert');
+  els.callbackStatus.textContent = (live ? '' : '[已停止] ') + lines.join('\n');
+}
+
+function renderAnomalies(anomalies, status) {
+  const items = anomalies.slice(-12);
+  els.anomalyList.innerHTML = '';
+  if (!items.length) {
+    const empty = document.createElement('div');
+    empty.className = 'anomaly-empty';
+    empty.textContent = (status.state === 'running')
+      ? '暂无回调异常：设备块未被占死，队列未丢归档帧。'
+      : '等待采集回调状态…';
+    els.anomalyList.appendChild(empty);
+    return;
+  }
+  for (const anomaly of items) {
+    const node = document.createElement('div');
+    node.className = `anomaly-item${anomaly.severity === 'error' ? ' error' : ''}`;
+    node.textContent = `[${anomaly.code}] ${anomaly.message}`;
+    els.anomalyList.appendChild(node);
+  }
+}
+
 function updateControls(state) {
   const active = state === 'running' || state === 'starting';
   const busy = active || state === 'stopping';
@@ -109,8 +165,12 @@ function applyStatus(status) {
     const report = status.last_report;
     const passed = report.checks?.filter((c) => c.ok).length ?? 0;
     const total = report.checks?.length ?? 0;
+    const exp = report.experiment || {};
+    const anomalies = report.anomalies?.length ?? 0;
     els.verifyResult.textContent = report.ok
-      ? `通过 ${passed}/${total}；视频 ${report.counts?.video_recorded ?? 0}，音频 ${report.counts?.audio_recorded ?? 0}，租约 0`
+      ? `通过 ${passed}/${total}；视频 ${report.counts?.video_recorded ?? 0}，音频 ${report.counts?.audio_recorded ?? 0}；` +
+        `头阻塞 ${exp.device?.head_blocked_total ?? 0}，租期越界 ${exp.device_video_pool?.term_violations ?? 0}，` +
+        `异常 ${anomalies}（详见 verification.json）`
       : `失败 ${passed}/${total}${report.error ? `：${report.error}` : ''}`;
     els.verifyResult.style.color = report.ok ? 'var(--ok)' : 'var(--bad)';
   }
@@ -145,10 +205,15 @@ function applyStatus(status) {
       `${name.padEnd(14, ' ')} alive=${w.alive} processed=${w.processed} errors=${w.errors}${w.last_error ? ` last=${w.last_error}` : ''}`
     );
     els.policyStats.textContent =
-      `retention decisions: lease=${status.policy.lease_decisions} copy=${status.policy.copy_decisions}\n` +
+      `mode: weight=${status.config?.weight_mode ?? '—'} retention=${status.config?.retention_mode ?? '—'}\n` +
+      `retention decisions: lease=${status.policy.lease_decisions} copy=${status.policy.copy_decisions} skip=${status.policy.skip_decisions ?? 0}\n` +
+      `archive order protected: ${status.policy.archive_order_protected ?? 0}  preview skips: ${status.policy.preview_skips ?? 0}\n` +
       `preview budget: tokens=${budget.tokens} consumed=${budget.consumed} refused=${budget.refused}\n` +
       workerLines.join('\n');
   }
+
+  renderCallbackStatus(status);
+  renderAnomalies(status.anomalies || [], status);
 
   if (status.latest_preview) {
     const latest = status.latest_preview;
@@ -263,7 +328,21 @@ function connectEvents() {
     updateAudioMeter(envelope.payload || {});
   });
   source.addEventListener('stats', (event) => {
-    try { applyStatus(JSON.parse(event.data)); } catch (_) { /* ignore transient partial */ }
+    try {
+      const envelope = JSON.parse(event.data);
+      applyStatus(envelope.payload || {});
+    } catch (_) { /* ignore transient partial */ }
+  });
+  source.addEventListener('anomaly', (event) => {
+    const envelope = JSON.parse(event.data);
+    const payload = envelope.payload || {};
+    const level = payload.severity === 'error' ? 'error' : 'warn';
+    addLog('anomaly', `[${payload.code}] ${payload.message}`, level);
+    refreshStatus();
+  });
+  source.addEventListener('sequence_gap', (event) => {
+    const envelope = JSON.parse(event.data);
+    addLog('sequence_gap', JSON.stringify(envelope.payload || {}), 'warn');
   });
   for (const type of ['capture_failed', 'worker_failed', 'sequence_error', 'control_failed', 'stop_failed']) {
     source.addEventListener(type, (event) => {
@@ -285,6 +364,12 @@ function connectEvents() {
 els.slowRender.addEventListener('input', () => {
   els.slowValue.textContent = `${els.slowRender.value} ms`;
 });
+els.releaseLag.addEventListener('input', () => {
+  els.releaseLagValue.textContent = `${els.releaseLag.value} ms`;
+});
+els.captureWait.addEventListener('input', () => {
+  els.captureWaitValue.textContent = `${els.captureWait.value} ms`;
+});
 els.deviceSelect.addEventListener('change', updateDeviceDescription);
 els.clearLogBtn.addEventListener('click', () => { els.eventLog.innerHTML = ''; });
 
@@ -293,12 +378,20 @@ els.startBtn.addEventListener('click', async () => {
     device_id: els.deviceSelect.value,
     rhythm: els.rhythmSelect.value,
     slow_render_ms: Number(els.slowRender.value),
+    weight_mode: els.weightSelect.value,
     retention_mode: els.retentionSelect.value,
+    consumer_release_lag_ms: Number(els.releaseLag.value),
+    capture_wait_ms: Number(els.captureWait.value),
+    stop_after_video: Number(els.stopAfterSelect.value),
     drop_budget_per_second: Number(els.dropBudget.value),
   };
+  const slots = Number(els.deviceSlots.value);
+  if (slots > 0) payload.device_slots = slots;
   setMessage('正在启动内核：创建输出文件、工作队列、设备回调线程和广播总线…');
   els.startBtn.disabled = true;
   els.stopBtn.disabled = true;
+  els.verifyResult.textContent = '尚未停止核验';
+  els.verifyResult.style.color = '';
   try {
     const response = await fetch('/api/start', {
       method: 'POST',
@@ -308,7 +401,7 @@ els.startBtn.addEventListener('click', async () => {
     const data = await response.json();
     if (!response.ok || !data.ok) throw new Error(data.error || `HTTP ${response.status}`);
     setMessage(`采集回调已启动：真实帧正通过 SSE 进入预览，同时写入 ${data.status.output_dir}`, 'ok');
-    addLog('control', `start ${payload.device_id} / ${payload.rhythm} / slow=${payload.slow_render_ms}ms`, 'ok');
+    addLog('control', `start ${payload.device_id} / ${payload.rhythm} / weight=${payload.weight_mode} / slow=${payload.slow_render_ms}ms / slots=${payload.device_slots ?? 'default'}`, 'ok');
     applyStatus(data.status);
   } catch (error) {
     setMessage(`启动失败，失败已反馈到回调信号面板：${error.message}`, 'error');
